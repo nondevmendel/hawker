@@ -112,6 +112,15 @@ def _attr_parts(parts, font_name=None):
         return None
 
 
+
+def _display_asleep():
+    """True when the main display is off (lid closed, display sleep, dark wake)."""
+    try:
+        import Quartz
+        return bool(Quartz.CGDisplayIsAsleep(Quartz.CGMainDisplayID()))
+    except Exception:
+        return False
+
 class _AddSiteDelegate(AppKit.NSObject):
     """NSTextField delegate — fires callback when Return is pressed."""
 
@@ -177,6 +186,8 @@ class HawkerApp(rumps.App):
         self._social_url      = ""
         self._social_upload   = False    # may the alert's shots go to the Hawker gallery
         self._alerted_session = 0.0
+        self._last_poll       = 0.0      # wall-clock time of the previous poll
+        self._last_alert_ts   = 0.0      # when the last drain alert was started
         self._alerts_sent     = 0
         self._session_cat     = None
         self._session_app     = ""
@@ -271,6 +282,26 @@ class HawkerApp(rumps.App):
     def _poll(self):
         # Shabbat / Yom Tov: no computer use, so count nothing at all.
         if _t.is_shabbat():
+            self._social_start = 0.0
+            self._last_domain = None
+            self._flush_session()
+            return
+
+        # Lid closed or Mac asleep: the poll loop only runs during brief
+        # "dark wakes", and a long gap since the last poll means the Mac slept.
+        # Either way nobody is using it, so count nothing and end any social
+        # stretch (Nov 22: a reddit tab left open over a closed lid became an
+        # "86 min" alert on wake).
+        now = time.time()
+        prev = self._last_poll
+        slept = prev and now - prev > 3 * POLL_INTERVAL
+        self._last_poll = now
+        if slept or _display_asleep():
+            # Closing the lid ends a running sales call, as of the last poll
+            # while awake (Dec 22: a call left on overnight showed 18.5h).
+            live = self._running_sales()
+            if live:
+                self._stop_sales(live, end_ts=(prev if slept else now) or now)
             self._social_start = 0.0
             self._last_domain = None
             self._flush_session()
@@ -438,8 +469,10 @@ class HawkerApp(rumps.App):
             if self._alerted_session != self._social_start:
                 self._alerted_session = self._social_start
                 self._alerts_sent = 0
-            if elapsed // _t.DRAIN_ALERT_SECS > self._alerts_sent:
+            if (elapsed // _t.DRAIN_ALERT_SECS > self._alerts_sent
+                    and time.time() - self._last_alert_ts > 60):
                 self._alerts_sent = elapsed // _t.DRAIN_ALERT_SECS
+                self._last_alert_ts = time.time()
                 threading.Thread(target=self._drain_alert,
                                  args=(self._social_start,), daemon=True).start()
             timers.append((f"{elapsed // 3600}:{(elapsed % 3600) // 60:02d}:{elapsed % 60:02d}", _RED))
@@ -548,9 +581,9 @@ margin-bottom:14px;text-shadow:0 0 20px #22c55e;">💰&nbsp; YOU STACKED IT &nbs
     def _sales_name(self, category):
         return next(name for cat, name, _ in SALES_LINES if cat == category)
 
-    def _stop_sales(self, category):
+    def _stop_sales(self, category, end_ts=None):
         st = self._sales[category]
-        elapsed = time.time() - st["start_ts"]
+        elapsed = max(0.0, (end_ts or time.time()) - st["start_ts"])
         st["accumulated"] += elapsed
         st["running"] = False
         _t.meta_set(f"{category}_active_since", None)
